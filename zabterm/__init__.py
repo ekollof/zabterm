@@ -41,7 +41,7 @@ try:
 
     __version__ = _pkg_version("zabterm")
 except Exception:
-    __version__ = "1.0.0"
+    __version__ = "1.0.1"
 
 
 class ZabbixAPIError(Exception):
