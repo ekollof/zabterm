@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """ZabTerm - A Textual-based Zabbix alerts monitor."""
 
+from __future__ import annotations
+
 import asyncio
 import configparser
 import json
+import re
 import sys
 import time
 from datetime import datetime
@@ -32,6 +35,35 @@ NOTIFICATION_URGENCY = {"low": 0, "normal": 1, "critical": 2}
 NOTIFICATION_TIMEOUT = 5.0
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("zabterm")
+except Exception:
+    __version__ = "1.0.0"
+
+
+class ZabbixAPIError(Exception):
+    """Raised when the Zabbix API returns an error."""
+
+
+class _AuthExpired(ZabbixAPIError):
+    """Raised when the session token is rejected and a re-login may help."""
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Convert API/config values (usually strings) to int without raising."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_priority(value: Any) -> int:
+    """Coerce a Zabbix severity to 0-5; unknown/out-of-range becomes 0."""
+    priority = _safe_int(value, 0)
+    return priority if 0 <= priority <= 5 else 0
 
 
 def notification_icon() -> str:
@@ -62,8 +94,13 @@ def load_wallust_theme() -> Optional[Theme]:
     except (json.JSONDecodeError, OSError):
         return None
 
+    if not isinstance(data, dict):
+        return None
+
     special = data.get("special", {})
     colors = data.get("colors", {})
+    if not isinstance(special, dict) or not isinstance(colors, dict):
+        return None
 
     background = special.get("background")
     foreground = special.get("foreground")
@@ -72,20 +109,24 @@ def load_wallust_theme() -> Optional[Theme]:
         return None
 
     # Map wallust colorN palette to Textual theme colors
-    return Theme(
-        name="wallust",
-        primary=colors.get("color4", "#757E97"),
-        secondary=colors.get("color5", "#80899A"),
-        accent=colors.get("color3", "#7B7585"),
-        foreground=foreground,
-        background=background,
-        success=colors.get("color2", "#8C7A5D"),
-        warning=colors.get("color11", "#948CA0"),
-        error=colors.get("color1", "#6F7888"),
-        surface=colors.get("color0", "#403F40"),
-        panel=colors.get("color8", "#9B9DA1"),
-        dark=True,
-    )
+    try:
+        return Theme(
+            name="wallust",
+            primary=colors.get("color4", "#757E97"),
+            secondary=colors.get("color5", "#80899A"),
+            accent=colors.get("color3", "#7B7585"),
+            foreground=foreground,
+            background=background,
+            success=colors.get("color2", "#8C7A5D"),
+            warning=colors.get("color11", "#948CA0"),
+            error=colors.get("color1", "#6F7888"),
+            surface=colors.get("color0", "#403F40"),
+            panel=colors.get("color8", "#9B9DA1"),
+            dark=True,
+        )
+    except Exception:
+        # A malformed colors.json (bad hex values etc.) must not crash startup.
+        return None
 
 
 class ZabbixAPI:
@@ -102,54 +143,117 @@ class ZabbixAPI:
         self.url = url.rstrip("/") + "/api_jsonrpc.php"
         self.username = username
         self.password = password
-        self.api_key = api_key
+        # An empty api_key (e.g. "api_key =" in config) counts as absent.
+        self.api_key = api_key.strip() if isinstance(api_key, str) else api_key
+        if not self.api_key:
+            self.api_key = None
         self.verify_ssl = verify_ssl
         self.auth_token = None
-        self.use_api_key = api_key is not None
+        self.use_api_key = self.api_key is not None
 
         # Cache for user macros (rarely change)
         self._macros_cache = {}
         self._macros_cache_time = {}
         self._macros_cache_ttl = 300  # 5 minutes
 
-        # Cache for trigger data (short-lived)
+        # Cache for trigger data (short-lived), keyed by request parameters
+        # so different severity/ack filters never serve each other's results.
         self._triggers_cache = None
+        self._triggers_cache_key = None
         self._triggers_cache_time = 0
         self._triggers_cache_ttl = 5  # 5 seconds minimum between fetches
 
-    async def _request(self, method: str, params: Optional[dict] = None) -> Any:
-        """Make async API request."""
+    async def _request_once(self, method: str, params: Optional[dict] = None) -> Any:
+        """Make a single async API request (no re-login retry)."""
         payload = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
 
-        if self.use_api_key:
-            headers = {"Authorization": f"Bearer {self.api_key}"}
-        else:
-            headers = {}
-            if self.auth_token and method != "user.login":
-                payload["auth"] = self.auth_token
+        # Authenticate via the Authorization header. The legacy "auth"
+        # request property is deprecated since Zabbix 7.0 and rejected
+        # outright from 7.4 ("unexpected parameter auth"), so it must
+        # never be sent (Bearer header is supported since 6.2).
+        headers = {}
+        token = self.api_key or self.auth_token
+        if token and method != "user.login":
+            headers = {"Authorization": f"Bearer {token}"}
 
         try:
             async with httpx.AsyncClient(verify=self.verify_ssl) as client:
                 response = await client.post(
                     self.url, json=payload, headers=headers, timeout=10.0
                 )
-                response.raise_for_status()
-                result = response.json()
-
-                if "error" in result:
-                    raise Exception(f"API Error: {result['error']}")
-
-                return result.get("result")
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    if e.response is not None and e.response.status_code in (401, 403):
+                        raise _AuthExpired(
+                            f"Authorization failed (HTTP {e.response.status_code})"
+                        ) from e
+                    raise
+        except _AuthExpired:
+            raise
         except httpx.HTTPError as e:
-            raise Exception(f"Connection error: {e}")
+            raise ZabbixAPIError(f"Connection error: {e}") from e
+
+        try:
+            result = response.json()
+        except ValueError as e:
+            raise ZabbixAPIError(
+                "Invalid response from Zabbix server (not JSON)"
+            ) from e
+
+        if not isinstance(result, dict):
+            raise ZabbixAPIError("Invalid response from Zabbix server")
+
+        if "error" in result:
+            error = result["error"] or {}
+            if isinstance(error, dict):
+                detail = f"{error.get('message', '')} {error.get('data', '')}".lower()
+            else:
+                detail = str(error).lower()
+            if any(
+                marker in detail
+                for marker in (
+                    "not authorized",
+                    "session terminated",
+                    "invalid session",
+                    "authorization failure",
+                )
+            ):
+                raise _AuthExpired(f"API Error: {error}")
+            raise ZabbixAPIError(f"API Error: {error}")
+
+        return result.get("result")
+
+    async def _request(self, method: str, params: Optional[dict] = None) -> Any:
+        """Make async API request, re-logging in once if the session expired.
+
+        Session tokens from user.login expire after the server-side
+        session timeout; without this a long-running monitor would
+        error on every refresh until restarted. API-key auth cannot
+        re-login (and permanent tokens do not expire), so it is not
+        retried.
+        """
+        try:
+            return await self._request_once(method, params)
+        except _AuthExpired as e:
+            if self.use_api_key or method == "user.login":
+                raise ZabbixAPIError(str(e)) from e
+            await self.login()
+            try:
+                return await self._request_once(method, params)
+            except _AuthExpired as retry_error:
+                raise ZabbixAPIError(str(retry_error)) from retry_error
 
     async def login(self):
         """Authenticate with Zabbix."""
         if self.use_api_key:
             return
-        self.auth_token = await self._request(
+        token = await self._request_once(
             "user.login", {"username": self.username, "password": self.password}
         )
+        if not token or not isinstance(token, str):
+            raise ZabbixAPIError("Login failed: server returned no session token")
+        self.auth_token = token
 
     async def get_triggers(
         self,
@@ -159,9 +263,15 @@ class ZabbixAPI:
     ):
         """Get active triggers (alerts) with caching."""
         current_time = time.time()
+        cache_key = (min_severity, only_unacknowledged)
 
-        # Return cached data if available and not expired
-        if not force and self._triggers_cache is not None:
+        # Return cached data if available for these exact parameters
+        # and not expired
+        if (
+            not force
+            and self._triggers_cache is not None
+            and self._triggers_cache_key == cache_key
+        ):
             age = current_time - self._triggers_cache_time
             if age < self._triggers_cache_ttl:
                 return self._triggers_cache
@@ -190,10 +300,13 @@ class ZabbixAPI:
             params["withLastEventUnacknowledged"] = True
 
         result = await self._request("trigger.get", params)
+        if result is None:
+            result = []
 
-        # Update cache
+        # Update cache (timestamp at completion, not request start)
         self._triggers_cache = result
-        self._triggers_cache_time = current_time
+        self._triggers_cache_key = cache_key
+        self._triggers_cache_time = time.time()
 
         return result
 
@@ -209,29 +322,34 @@ class ZabbixAPI:
                 return self._macros_cache[cache_key]
 
         macros = {}
+        complete = True
 
         # Get global macros - always fetch these
         try:
             global_params = {"output": ["macro", "value"], "globalmacro": True}
             global_macros = await self._request("usermacro.get", global_params)
-            for m in global_macros:
-                macros[m["macro"]] = m["value"]
-        except Exception as e:
-            pass  # Log in calling code
+            for m in global_macros or []:
+                if m.get("macro") is not None:
+                    macros[m["macro"]] = m.get("value", "")
+        except Exception:
+            complete = False
 
         # Get host-level macros if hostids provided (these override global)
         if hostids:
             try:
                 host_params = {"output": ["macro", "value"], "hostids": hostids}
                 host_macros = await self._request("usermacro.get", host_params)
-                for m in host_macros:
-                    macros[m["macro"]] = m["value"]
-            except Exception as e:
-                pass  # Log in calling code
+                for m in host_macros or []:
+                    if m.get("macro") is not None:
+                        macros[m["macro"]] = m.get("value", "")
+            except Exception:
+                complete = False
 
-        # Update cache
-        self._macros_cache[cache_key] = macros
-        self._macros_cache_time[cache_key] = current_time
+        # Only cache complete results: caching a partial/empty result
+        # after a transient failure would hide macros for the full TTL.
+        if complete:
+            self._macros_cache[cache_key] = macros
+            self._macros_cache_time[cache_key] = time.time()
 
         return macros
 
@@ -247,7 +365,9 @@ class ZabbixAPI:
             "action": 7,  # 1 (close) + 2 (acknowledge) + 4 (add message)
             "message": message,
         }
-        return await self._request("event.acknowledge", params)
+        result = await self._request("event.acknowledge", params)
+        self._triggers_cache = None
+        return result
 
     async def acknowledge_only(self, eventid: str):
         """Acknowledge an event without closing."""
@@ -255,7 +375,9 @@ class ZabbixAPI:
             "eventids": [eventid],  # Must be array
             "action": 2,  # 2 = acknowledge event
         }
-        return await self._request("event.acknowledge", params)
+        result = await self._request("event.acknowledge", params)
+        self._triggers_cache = None
+        return result
 
     async def add_message_to_event(self, eventid: str, message: str):
         """Add a message to an event."""
@@ -264,7 +386,9 @@ class ZabbixAPI:
             "action": 6,  # 2 (acknowledge) + 4 (add message)
             "message": message,
         }
-        return await self._request("event.acknowledge", params)
+        result = await self._request("event.acknowledge", params)
+        self._triggers_cache = None
+        return result
 
     async def get_event_acknowledges(self, eventid: str):
         """Get acknowledgment history for an event."""
@@ -274,8 +398,8 @@ class ZabbixAPI:
             "output": ["eventid"],
         }
         result = await self._request("event.get", params)
-        if result and len(result) > 0:
-            return result[0].get("acknowledges", [])
+        if isinstance(result, list) and result:
+            return result[0].get("acknowledges", []) or []
         return []
 
 
@@ -292,8 +416,6 @@ class StatsBar(Static):
     def render(self) -> str:
         spinner = ""
         if self.refreshing:
-            import time
-
             spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
             spinner = f" {spinners[int(time.time() * 10) % len(spinners)]}"
 
@@ -307,201 +429,8 @@ class StatsBar(Static):
         )
 
 
-class DetailScreen(ModalScreen):
-    """Screen showing detailed information about an alert."""
 
-    CSS = """
-    DetailScreen {
-        align: center middle;
-    }
 
-    #detail-container {
-        width: 80%;
-        height: auto;
-        max-height: 80%;
-        background: $surface;
-        border: thick $primary;
-        padding: 1 2;
-    }
-
-    #detail-content {
-        height: auto;
-        overflow-y: auto;
-    }
-    """
-
-    BINDINGS = [
-        ("escape", "dismiss", "Close"),
-        ("enter", "dismiss", "Close"),
-    ]
-
-    def __init__(self, trigger_data: dict, user_macros: Optional[dict] = None):
-        super().__init__()
-        self.trigger_data = trigger_data
-        self.user_macros = user_macros or {}
-
-    def compose(self) -> ComposeResult:
-        """Create child widgets."""
-        with Container(id="detail-container"):
-            yield Static(self._format_details(), id="detail-content")
-
-    def _format_details(self) -> str:
-        """Format trigger details for display."""
-        trigger = self.trigger_data
-
-        priority_names = {
-            0: "Not classified",
-            1: "Information",
-            2: "Warning",
-            3: "Average",
-            4: "High",
-            5: "Disaster",
-        }
-
-        priority = int(trigger.get("priority", 0))
-        severity = priority_names.get(priority, "Unknown")
-
-        host_info = trigger.get("hosts", [{}])[0] if trigger.get("hosts") else {}
-        host_name = host_info.get("name", "Unknown")
-        host_id = host_info.get("host", "Unknown")
-        host_status = "Enabled" if host_info.get("status") == "0" else "Disabled"
-
-        last_event = trigger.get("lastEvent", [{}])
-        if isinstance(last_event, list):
-            last_event = last_event[0] if last_event else {}
-
-        acknowledged = last_event.get("acknowledged", "0") == "1"
-        event_id = last_event.get("eventid", "N/A")
-        event_time = int(last_event.get("clock", 0))
-        event_time_str = (
-            datetime.fromtimestamp(event_time).strftime("%Y-%m-%d %H:%M:%S")
-            if event_time
-            else "N/A"
-        )
-        event_opdata = last_event.get("opdata", "")
-
-        last_change = int(trigger.get("lastchange", 0))
-        last_change_str = datetime.fromtimestamp(last_change).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-
-        duration = int(datetime.now().timestamp()) - last_change
-        hours, remainder = divmod(duration, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        duration_str = f"{hours}h {minutes}m {seconds}s"
-
-        trigger_url = trigger.get("url", "").strip()
-        comments = trigger.get("comments", "").strip()
-        # Normalize expression - Zabbix escapes square brackets with backslashes
-        # but Rich's escape() doesn't understand this, so we unescape them first
-        expression = (
-            trigger.get("expression", "N/A")
-            .strip()
-            .replace("\\[", "[")
-            .replace("\\]", "]")
-        )
-        error = trigger.get("error", "").strip()
-        opdata = (event_opdata if event_opdata else trigger.get("opdata", "")).strip()
-
-        import re
-
-        # Replace built-in Zabbix macros with actual values
-        # Get item values for {ITEM.VALUE} and {ITEM.LASTVALUE} macros
-        items = trigger.get("items", [])
-        if items:
-            item_value = items[0].get("lastvalue", "")
-            comments = re.sub(r"\{ITEM\.(?:LAST)?VALUE\d*\}", str(item_value), comments)
-
-        # Replace host macros
-        comments = re.sub(r"\{HOST\.NAME\}", host_name, comments)
-        comments = re.sub(r"\{HOST\.HOST\}", host_id, comments)
-
-        # Replace event macros
-        if opdata and "{" not in opdata:
-            comments = re.sub(r"\{EVENT\.OPDATA\}", opdata, comments)
-
-        # Replace user-defined macros
-        for macro, value in self.user_macros.items():
-            # Handle both regular macros and context-aware macros
-            # {$MACRO} or {$MACRO:"context"}
-            base_macro = macro.rstrip("}")
-            # Pattern matches base macro + optional context + closing brace
-            pattern = re.escape(base_macro) + r"(?::[^}]+)?\}"
-            comments = re.sub(pattern, value, comments)
-
-        tags = trigger.get("tags", [])
-        tags_str = (
-            ", ".join([f"{escape(t['tag'])}:{escape(t['value'])}" for t in tags])
-            if tags
-            else "None"
-        )
-
-        items = trigger.get("items", [])
-        items_info = []
-        current_values = []
-        for item in items[:5]:
-            item_name = item.get("name", "Unknown")
-            last_value = item.get("lastvalue", "N/A")
-            items_info.append(
-                f"  • {escape(item_name)}\n    Value: {escape(str(last_value))}"
-            )
-            if "pused" in item.get("key_", "") or "percent" in item_name.lower():
-                try:
-                    val = float(last_value)
-                    current_values.append(f"{val:.1f}%")
-                except (ValueError, TypeError):
-                    pass
-        items_str = "\n".join(items_info) if items_info else "  None"
-
-        current_value_str = ", ".join(current_values) if current_values else None
-
-        details = f"""[bold]Alert Details[/bold]
-
-[bold yellow]═══ Trigger Information ═══[/bold yellow]
-[bold cyan]Trigger ID:[/bold cyan] {trigger.get("triggerid", "N/A")}
-[bold cyan]Description:[/bold cyan] {escape(trigger.get("description", "N/A"))}
-[bold cyan]Severity:[/bold cyan] {severity} (Priority: {priority})
-[bold cyan]Status:[/bold cyan] PROBLEM
-[bold cyan]Duration:[/bold cyan] {duration_str}"""
-
-        if current_value_str:
-            details += f"\n[bold cyan]Current Value:[/bold cyan] {current_value_str}"
-        elif opdata and "{" not in opdata:
-            details += f"\n[bold cyan]Operational Data:[/bold cyan] {escape(opdata)}"
-
-        details += f"\n[bold cyan]Expression:[/bold cyan] {escape(expression)}"
-
-        if error:
-            details += f"\n[bold red]Error:[/bold red] {escape(error)}"
-
-        if trigger_url:
-            details += f"\n[bold cyan]URL:[/bold cyan] {escape(trigger_url)}"
-
-        if comments:
-            details += f"\n\n[bold cyan]Comments:[/bold cyan]\n{escape(comments)}"
-
-        details += f"""
-
-[bold yellow]═══ Host Information ═══[/bold yellow]
-[bold cyan]Host Name:[/bold cyan] {escape(host_name)}
-[bold cyan]Host ID:[/bold cyan] {host_id}
-[bold cyan]Host Status:[/bold cyan] {host_status}
-
-[bold yellow]═══ Event Information ═══[/bold yellow]
-[bold cyan]Event ID:[/bold cyan] {event_id}
-[bold cyan]Event Time:[/bold cyan] {event_time_str}
-[bold cyan]Last Change:[/bold cyan] {last_change_str}
-[bold cyan]Acknowledged:[/bold cyan] {"Yes ✓" if acknowledged else "No ✗"}
-
-[bold yellow]═══ Tags ═══[/bold yellow]
-{tags_str}
-
-[bold yellow]═══ Related Items ═══[/bold yellow]
-{items_str}
-
-[dim]Press ESC or ENTER to close[/dim]
-"""
-        return details
 
 
 class MessageInputScreen(ModalScreen):
@@ -688,28 +617,87 @@ class ZabTerm(App):
         self._restoring_selection = False
         self._refresh_lock = asyncio.Lock()
         self._detail_generation = 0
+        # Cache of hostid-tuple -> (template ids, timestamp) for detail lookups
+        self._template_cache: dict = {}
         self._wal_path = Path.home() / ".cache" / "wal" / "colors.json"
         self._wal_mtime = 0.0
+        self._wal_registered = False
 
     def load_config(self, config_path: str) -> configparser.ConfigParser:
-        """Load configuration from INI file."""
-        config = configparser.ConfigParser()
+        """Load and validate configuration from INI file.
+
+        Raises SystemExit with a readable message on any problem.
+        (App.exit() cannot be used here: it is called before the app
+        is running and does not stop construction.)
+        """
+        # interpolation=None: passwords/URLs containing "%" must not be
+        # treated as interpolation syntax (which crashes on read).
+        config = configparser.ConfigParser(interpolation=None)
 
         if not Path(config_path).exists():
-            self.exit(message=f"Config file not found: {config_path}")
+            raise SystemExit(f"Config file not found: {config_path}")
 
-        config.read(config_path)
+        try:
+            config.read(config_path)
+        except configparser.Error as e:
+            raise SystemExit(f"Invalid config file {config_path}: {e}") from e
 
-        if not config.has_option("zabbix", "url"):
-            self.exit(message="Missing config: [zabbix] url")
+        def _value(section: str, option: str) -> Optional[str]:
+            """Stripped option value, or None when absent/empty."""
+            if not config.has_option(section, option):
+                return None
+            value = config.get(section, option, raw=True).strip()
+            return value or None
 
-        has_api_key = config.has_option("zabbix", "api_key")
-        has_credentials = config.has_option("zabbix", "username") and config.has_option(
-            "zabbix", "password"
+        if not _value("zabbix", "url"):
+            raise SystemExit("Missing config: [zabbix] url")
+
+        has_api_key = _value("zabbix", "api_key") is not None
+        has_credentials = (
+            _value("zabbix", "username") is not None
+            and _value("zabbix", "password") is not None
         )
 
         if not has_api_key and not has_credentials:
-            self.exit(message="Must provide either api_key or username+password")
+            raise SystemExit("Must provide either api_key or username+password")
+
+        # Fail fast on malformed typed values instead of crashing (or
+        # silently misbehaving) later in the refresh loop.
+        def _validate_ints(section: str, option: str, minimum, maximum=None):
+            if not config.has_option(section, option):
+                return
+            raw = config.get(section, option, raw=True).strip()
+            try:
+                value = int(raw)
+            except ValueError:
+                raise SystemExit(
+                    f"Invalid config: [{section}] {option} = {raw!r} "
+                    f"(must be an integer)"
+                ) from None
+            if value < minimum or (maximum is not None and value > maximum):
+                bound = f"{minimum}-{maximum}" if maximum is not None else f">= {minimum}"
+                raise SystemExit(
+                    f"Invalid config: [{section}] {option} = {value} "
+                    f"(must be {bound})"
+                )
+
+        def _validate_bool(section: str, option: str):
+            if not config.has_option(section, option):
+                return
+            raw = config.get(section, option, raw=True).strip()
+            if raw.lower() not in ("1", "yes", "true", "on", "0", "no", "false", "off"):
+                raise SystemExit(
+                    f"Invalid config: [{section}] {option} = {raw!r} "
+                    f"(must be true/false)"
+                )
+
+        _validate_ints("zabbix", "refresh_interval", 1)
+        _validate_ints("display", "refresh_interval", 1)
+        _validate_ints("display", "severity_filter", 0, 5)
+        _validate_ints("display", "max_alerts", 0)
+        _validate_bool("zabbix", "verify_ssl")
+        _validate_bool("display", "show_acknowledged")
+        _validate_bool("notifications", "enable")
 
         return config
 
@@ -739,11 +727,13 @@ class ZabTerm(App):
         if wallust_theme:
             self.register_theme(wallust_theme)
             self.theme = "wallust"
+            self._wal_registered = True
             try:
                 self._wal_mtime = self._wal_path.stat().st_mtime
             except OSError:
                 self._wal_mtime = 0.0
-            self.set_interval(2, self._check_wallust_theme)
+        # Always poll so a theme that appears after startup is picked up
+        self.set_interval(2, self._check_wallust_theme)
 
         critical_table = self.query_one("#critical-table", DataTable)
         info_table = self.query_one("#info-table", DataTable)
@@ -758,6 +748,8 @@ class ZabTerm(App):
 
         verify_ssl = self.config.getboolean("zabbix", "verify_ssl", fallback=True)
         api_key = self.config.get("zabbix", "api_key", fallback=None)
+        if isinstance(api_key, str):
+            api_key = api_key.strip() or None
 
         if api_key:
             self.zabbix = ZabbixAPI(
@@ -774,10 +766,14 @@ class ZabTerm(App):
         # Initial login and data fetch
         self.run_worker(self._async_init(), exclusive=True)
 
-        # Set up periodic refresh
-        refresh_interval = self.config.getint(
-            "display", "refresh_interval", fallback=10
-        )
+        # Set up periodic refresh. Documented location is [zabbix];
+        # [display] is still honored for existing configs.
+        if self.config.has_option("zabbix", "refresh_interval"):
+            refresh_interval = self.config.getint("zabbix", "refresh_interval")
+        elif self.config.has_option("display", "refresh_interval"):
+            refresh_interval = self.config.getint("display", "refresh_interval")
+        else:
+            refresh_interval = 10
         self.set_interval(refresh_interval, self.refresh_data)
 
         # Update spinner animation 10 times per second when refreshing
@@ -835,10 +831,13 @@ class ZabTerm(App):
             self.log(f"Desktop notification failed: {e}")
 
     def send_terminal_bell(self) -> None:
-        """Send a bell signal to the terminal (tmux will flag it with attention)."""
-        # Print bell character to stdout - tmux will detect this and flag the window
-        sys.stdout.write("\a")
-        sys.stdout.flush()
+        """Send a bell signal to the terminal (tmux will flag it with attention).
+
+        Uses Textual's bell(), which writes through the terminal driver;
+        writing "\\a" to stdout directly would interleave with the
+        screen Textual is drawing.
+        """
+        self.bell()
 
     def _update_spinner(self) -> None:
         """Update spinner animation."""
@@ -859,6 +858,10 @@ class ZabTerm(App):
             self.register_theme(new_theme)
             if self.theme == "wallust":
                 self.refresh_css(animate=False)
+            elif not self._wal_registered:
+                # Theme appeared after startup: activate it, as at startup
+                self._wal_registered = True
+                self.theme = "wallust"
 
     def action_refresh(self) -> None:
         """Manual refresh action - bypasses cache."""
@@ -889,43 +892,56 @@ class ZabTerm(App):
                     row_key = critical_table.ordered_rows[critical_table.cursor_row].key
                     self.show_detail_in_pane(row_key)
 
-    def action_close_alert(self) -> None:
-        """Close (acknowledge) the selected alert."""
-        # Determine which table has focus
+    def _selected_trigger(self):
+        """Return (trigger, event_id, acknowledged) for the focused table.
+
+        Returns None (after notifying the user) when there is no usable
+        selection. Shared by the close/ack/message actions.
+        """
         critical_table = self.query_one("#critical-table", DataTable)
         info_table = self.query_one("#info-table", DataTable)
 
         active_table = critical_table if critical_table.has_focus else info_table
 
-        # Get the selected row
         if active_table.cursor_row is None or active_table.row_count == 0:
             self.notify("No alert selected", severity="warning")
-            return
+            return None
 
         if active_table.cursor_row >= len(active_table.ordered_rows):
             self.notify("Invalid selection", severity="warning")
-            return
+            return None
 
-        row_key = active_table.ordered_rows[active_table.cursor_row].key
+        trigger_id = _row_key_value(
+            active_table.ordered_rows[active_table.cursor_row].key
+        )
 
-        if row_key not in self.triggers_cache:
+        if trigger_id is None or trigger_id not in self.triggers_cache:
             self.notify("Alert not found in cache", severity="error")
-            return
+            return None
 
-        trigger = self.triggers_cache[row_key]
+        trigger = self.triggers_cache[trigger_id]
 
-        # Get the event ID from the last event
-        last_event = trigger.get("lastEvent", [{}])
+        last_event = trigger.get("lastEvent", {})
         if isinstance(last_event, list):
             last_event = last_event[0] if last_event else {}
+        if not isinstance(last_event, dict):
+            last_event = {}
 
         event_id = last_event.get("eventid")
         if not event_id:
             self.notify("No event ID found for this alert", severity="error")
-            return
+            return None
 
-        # Check if already acknowledged
-        acknowledged = last_event.get("acknowledged", "0") == "1"
+        acknowledged = str(last_event.get("acknowledged", "0")) == "1"
+        return trigger, event_id, acknowledged
+
+    def action_close_alert(self) -> None:
+        """Close (acknowledge) the selected alert."""
+        selected = self._selected_trigger()
+        if selected is None:
+            return
+        trigger, event_id, acknowledged = selected
+
         if acknowledged:
             self.notify("Alert is already acknowledged", severity="info")
             # Still try to close it
@@ -935,41 +951,11 @@ class ZabTerm(App):
 
     def action_ack_alert(self) -> None:
         """Acknowledge the selected alert."""
-        # Determine which table has focus
-        critical_table = self.query_one("#critical-table", DataTable)
-        info_table = self.query_one("#info-table", DataTable)
-
-        active_table = critical_table if critical_table.has_focus else info_table
-
-        # Get the selected row
-        if active_table.cursor_row is None or active_table.row_count == 0:
-            self.notify("No alert selected", severity="warning")
+        selected = self._selected_trigger()
+        if selected is None:
             return
+        trigger, event_id, acknowledged = selected
 
-        if active_table.cursor_row >= len(active_table.ordered_rows):
-            self.notify("Invalid selection", severity="warning")
-            return
-
-        row_key = active_table.ordered_rows[active_table.cursor_row].key
-
-        if row_key not in self.triggers_cache:
-            self.notify("Alert not found in cache", severity="error")
-            return
-
-        trigger = self.triggers_cache[row_key]
-
-        # Get the event ID from the last event
-        last_event = trigger.get("lastEvent", [{}])
-        if isinstance(last_event, list):
-            last_event = last_event[0] if last_event else {}
-
-        event_id = last_event.get("eventid")
-        if not event_id:
-            self.notify("No event ID found for this alert", severity="error")
-            return
-
-        # Check if already acknowledged
-        acknowledged = last_event.get("acknowledged", "0") == "1"
         if acknowledged:
             self.notify("Alert is already acknowledged", severity="info")
             return
@@ -979,38 +965,10 @@ class ZabTerm(App):
 
     def action_message_alert(self) -> None:
         """Add a message to the selected alert."""
-        # Determine which table has focus
-        critical_table = self.query_one("#critical-table", DataTable)
-        info_table = self.query_one("#info-table", DataTable)
-
-        active_table = critical_table if critical_table.has_focus else info_table
-
-        # Get the selected row
-        if active_table.cursor_row is None or active_table.row_count == 0:
-            self.notify("No alert selected", severity="warning")
+        selected = self._selected_trigger()
+        if selected is None:
             return
-
-        if active_table.cursor_row >= len(active_table.ordered_rows):
-            self.notify("Invalid selection", severity="warning")
-            return
-
-        row_key = active_table.ordered_rows[active_table.cursor_row].key
-
-        if row_key not in self.triggers_cache:
-            self.notify("Alert not found in cache", severity="error")
-            return
-
-        trigger = self.triggers_cache[row_key]
-
-        # Get the event ID from the last event
-        last_event = trigger.get("lastEvent", [{}])
-        if isinstance(last_event, list):
-            last_event = last_event[0] if last_event else {}
-
-        event_id = last_event.get("eventid")
-        if not event_id:
-            self.notify("No event ID found for this alert", severity="error")
-            return
+        trigger, event_id, _acknowledged = selected
 
         # Show message input screen
         def handle_message(message: Optional[str]) -> None:
@@ -1197,8 +1155,12 @@ class ZabTerm(App):
         self, trigger: dict, generation: int
     ) -> None:
         """Fetch macros and update detail pane."""
-        hosts = trigger.get("hosts", [])
-        hostids = [host["hostid"] for host in hosts]
+        hosts = trigger.get("hosts") or []
+        hostids = [
+            host["hostid"]
+            for host in hosts
+            if isinstance(host, dict) and host.get("hostid")
+        ]
         user_macros = {}
         acknowledges = []
 
@@ -1207,39 +1169,51 @@ class ZabTerm(App):
             # Get global and host-level macros
             user_macros = await self.zabbix.get_user_macros(hostids)
 
-            # Also get template-level macros for the hosts
+            # Also get template-level macros for the hosts (all hosts,
+            # not just the first). Template ids are cached briefly so
+            # cursor movement does not issue a host.get per row.
             if hostids:
-                host_data = await self.zabbix._request(
-                    "host.get",
-                    {
-                        "output": ["hostid"],
-                        "hostids": hostids,
-                        "selectParentTemplates": ["templateid"],
-                    },
-                )
+                cache_key = tuple(sorted(str(h) for h in hostids))
+                cached = self._template_cache.get(cache_key)
+                if cached is not None and time.time() - cached[1] < 300:
+                    template_ids = cached[0]
+                else:
+                    host_data = await self.zabbix._request(
+                        "host.get",
+                        {
+                            "output": ["hostid"],
+                            "hostids": hostids,
+                            "selectParentTemplates": ["templateid"],
+                        },
+                    )
+                    template_ids = []
+                    for entry in host_data or []:
+                        for t in entry.get("parentTemplates") or []:
+                            if t.get("templateid"):
+                                template_ids.append(t["templateid"])
+                    template_ids = list(dict.fromkeys(template_ids))
+                    self._template_cache[cache_key] = (template_ids, time.time())
 
-                if host_data and host_data[0].get("parentTemplates"):
-                    template_ids = [
-                        t["templateid"] for t in host_data[0]["parentTemplates"]
-                    ]
-                    if template_ids:
-                        # Fetch macros from templates - templates are stored as hostids
-                        template_macros = await self.zabbix._request(
-                            "usermacro.get",
-                            {
-                                "output": ["macro", "value"],
-                                "hostids": template_ids,  # Use hostids for templates
-                            },
-                        )
-                        # Add template macros (host/global macros take precedence)
-                        for m in template_macros:
-                            if m["macro"] not in user_macros:
-                                user_macros[m["macro"]] = m["value"]
+                if template_ids:
+                    # Fetch macros from templates - templates are stored as hostids
+                    template_macros = await self.zabbix._request(
+                        "usermacro.get",
+                        {
+                            "output": ["macro", "value"],
+                            "hostids": template_ids,  # Use hostids for templates
+                        },
+                    )
+                    # Add template macros (host/global macros take precedence)
+                    for m in template_macros or []:
+                        if m.get("macro") is not None and m["macro"] not in user_macros:
+                            user_macros[m["macro"]] = m.get("value", "")
 
             # Get event acknowledgments
-            last_event = trigger.get("lastEvent", [{}])
+            last_event = trigger.get("lastEvent", {})
             if isinstance(last_event, list):
                 last_event = last_event[0] if last_event else {}
+            if not isinstance(last_event, dict):
+                last_event = {}
             event_id = last_event.get("eventid")
             if event_id:
                 acknowledges = await self.zabbix.get_event_acknowledges(event_id)
@@ -1252,9 +1226,13 @@ class ZabTerm(App):
             return
 
         detail_widget = self.query_one("#detail-content-widget", Static)
-        detail_widget.update(
-            self._format_trigger_details(trigger, user_macros, acknowledges)
-        )
+        try:
+            detail_widget.update(
+                self._format_trigger_details(trigger, user_macros, acknowledges)
+            )
+        except Exception as e:
+            self.log(f"Error formatting trigger details: {e}")
+            detail_widget.update("Failed to load alert details.")
 
     def _format_trigger_details(
         self, trigger: dict, user_macros: dict, acknowledges: list = None
@@ -1272,67 +1250,80 @@ class ZabTerm(App):
             5: "Disaster",
         }
 
-        priority = int(trigger.get("priority", 0))
+        priority = _safe_priority(trigger.get("priority", 0))
         severity = priority_names.get(priority, "Unknown")
 
-        host_info = trigger.get("hosts", [{}])[0] if trigger.get("hosts") else {}
-        host_name = host_info.get("name", "Unknown")
-        host_id = host_info.get("host", "Unknown")
-        host_status = "Enabled" if host_info.get("status") == "0" else "Disabled"
+        hosts = trigger.get("hosts") or []
+        host_info = hosts[0] if hosts and isinstance(hosts[0], dict) else {}
+        host_name = str(host_info.get("name") or "Unknown")
+        host_id = str(host_info.get("host") or "Unknown")
+        host_status = "Enabled" if str(host_info.get("status")) == "0" else "Disabled"
 
-        last_event = trigger.get("lastEvent", [{}])
+        last_event = trigger.get("lastEvent", {})
         if isinstance(last_event, list):
             last_event = last_event[0] if last_event else {}
+        if not isinstance(last_event, dict):
+            last_event = {}
 
-        acknowledged = last_event.get("acknowledged", "0") == "1"
-        event_id = last_event.get("eventid", "N/A")
-        event_time = int(last_event.get("clock", 0))
+        acknowledged = str(last_event.get("acknowledged", "0")) == "1"
+        event_id = last_event.get("eventid") or "N/A"
+        event_time = _safe_int(last_event.get("clock", 0))
         event_time_str = (
             datetime.fromtimestamp(event_time).strftime("%Y-%m-%d %H:%M:%S")
-            if event_time
+            if event_time > 0
+            else "N/A"
+        )
+        event_opdata = str(last_event.get("opdata") or "")
+
+        last_change = _safe_int(trigger.get("lastchange", 0))
+        last_change_str = (
+            datetime.fromtimestamp(last_change).strftime("%Y-%m-%d %H:%M:%S")
+            if last_change > 0
             else "N/A"
         )
 
-        last_change = int(trigger.get("lastchange", 0))
-        last_change_str = datetime.fromtimestamp(last_change).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        if last_change > 0:
+            duration = max(0, int(time.time()) - last_change)
+            hours, remainder = divmod(duration, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            duration_str = f"{hours}h {minutes}m {seconds}s"
+        else:
+            duration_str = "N/A"
 
-        duration = int(datetime.now().timestamp()) - last_change
-        hours, remainder = divmod(duration, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        duration_str = f"{hours}h {minutes}m {seconds}s"
-
-        trigger_url = trigger.get("url", "").strip()
-        comments = trigger.get("comments", "").strip()
+        trigger_url = str(trigger.get("url") or "").strip()
+        comments = str(trigger.get("comments") or "").strip()
         # Normalize expression - Zabbix escapes square brackets with backslashes
         # but Rich's escape() doesn't understand this, so we unescape them first
         expression = (
-            trigger.get("expression", "N/A")
+            str(trigger.get("expression") or "N/A")
             .strip()
             .replace("\\[", "[")
             .replace("\\]", "]")
         )
-        error = trigger.get("error", "").strip()
-
-        import re
+        error = str(trigger.get("error") or "").strip()
 
         # Get items early for macro replacement
-        items = trigger.get("items", [])
+        items = [i for i in (trigger.get("items") or []) if isinstance(i, dict)]
+
+        def _sub(pattern, value, text):
+            # Replacement via function so backslashes/group refs in the
+            # value (e.g. Windows paths from macros) are inserted
+            # literally instead of crashing re.sub or being interpreted.
+            replacement = "" if value is None else str(value)
+            return re.sub(pattern, lambda _m: replacement, text)
 
         # Replace built-in Zabbix macros with actual values
         if items:
             item_value = items[0].get("lastvalue", "")
-            comments = re.sub(r"\{ITEM\.(?:LAST)?VALUE\d*\}", str(item_value), comments)
+            comments = _sub(r"\{ITEM\.(?:LAST)?VALUE\d*\}", item_value, comments)
 
         # Replace host macros
-        comments = re.sub(r"\{HOST\.NAME\}", host_name, comments)
-        comments = re.sub(r"\{HOST\.HOST\}", host_id, comments)
+        comments = _sub(r"\{HOST\.NAME\}", host_name, comments)
+        comments = _sub(r"\{HOST\.HOST\}", host_id, comments)
 
         # Replace event macros
-        event_opdata = last_event.get("opdata", "")
         if event_opdata and "{" not in event_opdata:
-            comments = re.sub(r"\{EVENT\.OPDATA\}", event_opdata, comments)
+            comments = _sub(r"\{EVENT\.OPDATA\}", event_opdata, comments)
 
         # Replace user-defined macros
         for macro, value in user_macros.items():
@@ -1341,17 +1332,19 @@ class ZabTerm(App):
             if macro.endswith("}"):
                 base_macro = macro[:-1]  # Remove the closing brace
                 pattern = re.escape(base_macro) + r"(?::[^}]+)?\}"
-                # Escape backslashes in value to prevent regex interpretation
-                escaped_value = value.replace("\\", "\\\\")
-                comments = re.sub(pattern, escaped_value, comments)
+                comments = _sub(pattern, value, comments)
             else:
                 # If macro doesn't end with }, just do a direct replacement
-                escaped_value = value.replace("\\", "\\\\")
-                comments = re.sub(re.escape(macro), escaped_value, comments)
+                comments = _sub(re.escape(macro), value, comments)
 
-        tags = trigger.get("tags", [])
+        tags = [t for t in (trigger.get("tags") or []) if isinstance(t, dict)]
         tags_str = (
-            ", ".join([f"{escape(t['tag'])}:{escape(t['value'])}" for t in tags])
+            ", ".join(
+                [
+                    f"{escape(str(t.get('tag', '')))}:{escape(str(t.get('value', '')))}"
+                    for t in tags
+                ]
+            )
             if tags
             else "None"
         )
@@ -1359,10 +1352,10 @@ class ZabTerm(App):
         items_info = []
         current_values = []
         for item in items[:3]:
-            item_name = item.get("name", "Unknown")
+            item_name = str(item.get("name") or "Unknown")
             last_value = item.get("lastvalue", "N/A")
             items_info.append(f"  • {escape(item_name)}: {escape(str(last_value))}")
-            if "pused" in item.get("key_", "") or "percent" in item_name.lower():
+            if "pused" in str(item.get("key_") or "") or "percent" in item_name.lower():
                 try:
                     val = float(last_value)
                     current_values.append(f"{val:.1f}%")
@@ -1388,11 +1381,11 @@ class ZabTerm(App):
 
 [bold yellow]Host Information[/bold yellow]
 [cyan]Name:[/cyan] {escape(host_name)}
-[cyan]ID:[/cyan] {host_id}
+[cyan]ID:[/cyan] {escape(host_id)}
 [cyan]Status:[/cyan] {host_status}
 
 [bold yellow]Event Information[/bold yellow]
-[cyan]Event ID:[/cyan] {event_id}
+[cyan]Event ID:[/cyan] {escape(str(event_id))}
 [cyan]Time:[/cyan] {event_time_str}
 [cyan]Last Change:[/cyan] {last_change_str}
 [cyan]Ack:[/cyan] {"Yes ✓" if acknowledged else "No ✗"}
@@ -1415,28 +1408,36 @@ class ZabTerm(App):
         if acknowledges:
             details += "\n\n[bold yellow]Acknowledgments[/bold yellow]"
             for ack in acknowledges:
-                ack_time = int(ack.get("clock", 0))
+                if not isinstance(ack, dict):
+                    continue
+                ack_time = _safe_int(ack.get("clock", 0))
                 ack_time_str = (
                     datetime.fromtimestamp(ack_time).strftime("%Y-%m-%d %H:%M:%S")
-                    if ack_time
+                    if ack_time > 0
                     else "N/A"
                 )
-                ack_user = ack.get("name", "Unknown")
-                ack_message = ack.get("message", "")
-                ack_action = int(ack.get("action", 0))
+                ack_user = str(
+                    ack.get("name") or ack.get("username") or "Unknown"
+                )
+                ack_message = str(ack.get("message") or "")
+                ack_action = _safe_int(ack.get("action", 0))
 
-                # Decode action flags
-                action_parts = []
-                if ack_action & 1:
-                    action_parts.append("Acknowledged")
-                if ack_action & 4:
-                    action_parts.append("Severity changed")
-                if ack_action & 8:
-                    action_parts.append("Unacknowledged")
-                if ack_action & 16:
-                    action_parts.append("Suppressed")
-                if ack_action & 32:
-                    action_parts.append("Unsuppressed")
+                # Decode action flags (event.acknowledge bitmask:
+                # 1 close, 2 acknowledge, 4 message, 8 severity,
+                # 16 unacknowledge, 32 suppress, 64 unsuppress)
+                action_parts = [
+                    label
+                    for bit, label in (
+                        (1, "Closed"),
+                        (2, "Acknowledged"),
+                        (4, "Message added"),
+                        (8, "Severity changed"),
+                        (16, "Unacknowledged"),
+                        (32, "Suppressed"),
+                        (64, "Unsuppressed"),
+                    )
+                    if ack_action & bit
+                ]
 
                 action_str = ", ".join(action_parts) if action_parts else ""
 
@@ -1481,6 +1482,70 @@ class ZabTerm(App):
             triggers = await self.zabbix.get_triggers(
                 min_severity=min_severity, only_unacknowledged=not show_ack, force=force
             )
+
+            # Normalize and validate BEFORE touching the tables: a
+            # malformed trigger must never blank the display (the
+            # previous code cleared the tables first, then crashed on
+            # e.g. an out-of-range priority).
+            normalized = []
+            for t in triggers or []:
+                if not isinstance(t, dict):
+                    continue
+                tid = t.get("triggerid")
+                if tid is None or str(tid) == "":
+                    continue
+                t["triggerid"] = str(tid)
+                if not isinstance(t.get("hosts"), list):
+                    t["hosts"] = []
+                t["description"] = str(t.get("description") or "Unknown")
+                normalized.append(t)
+            triggers = normalized
+
+            # Apply configured ordering, then the display cap
+            sort_by = (
+                self.config.get("display", "sort_by", fallback="lastchange")
+                .strip()
+                .lower()
+            )
+
+            def _lastchange(t):
+                return _safe_int(t.get("lastchange", 0))
+
+            if sort_by == "priority":
+                triggers.sort(
+                    key=lambda t: (_safe_priority(t.get("priority")), _lastchange(t)),
+                    reverse=True,
+                )
+            else:
+                triggers.sort(key=_lastchange, reverse=True)
+
+            max_alerts = self.config.getint("display", "max_alerts", fallback=0)
+            if max_alerts > 0:
+                triggers = triggers[:max_alerts]
+
+            # Counts, pane split, and new-critical detection computed
+            # from the validated list (notifications are sent later,
+            # after the tables have been repopulated).
+            severity_counts = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+            critical_triggers = []
+            info_triggers = []
+            for trigger in triggers:
+                priority = _safe_priority(trigger.get("priority"))
+                severity_counts[priority] += 1
+                if priority >= 2:
+                    critical_triggers.append(trigger)
+                else:
+                    info_triggers.append(trigger)
+
+            current_critical_ids = {
+                t["triggerid"]
+                for t in triggers
+                if _safe_priority(t.get("priority")) >= 4
+            }
+            new_critical_alerts = (
+                set() if self.initial_load else current_critical_ids - self.known_critical_alerts
+            )
+            was_initial_load = self.initial_load
 
             # Snapshot selection AFTER the network call and IMMEDIATELY before
             # clear(), so we capture the latest cursor and never observe the
@@ -1529,150 +1594,57 @@ class ZabTerm(App):
                 5: ("Disaster", "bold red"),
             }
 
-            severity_counts = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
 
-            # Separate triggers into critical/high and info/low
-            critical_triggers = []
-            info_triggers = []
 
-            for trigger in triggers:
-                priority = int(trigger["priority"])
-                severity_counts[priority] += 1
+            def _add_rows(table, pane_triggers):
+                for trigger in pane_triggers:
+                    priority = _safe_priority(trigger.get("priority"))
+                    trigger_id = trigger["triggerid"]
+                    new_triggers_cache[trigger_id] = trigger
 
-                # Priority 2-5: Warning, Average, High, Disaster -> Critical pane
-                # Priority 0-1: Not classified, Information -> Info pane
-                if priority >= 2:
-                    critical_triggers.append(trigger)
-                else:
-                    info_triggers.append(trigger)
-
-            # Sort by lastchange (most recent first)
-            critical_triggers.sort(
-                key=lambda t: int(t.get("lastchange", 0)), reverse=True
-            )
-            info_triggers.sort(key=lambda t: int(t.get("lastchange", 0)), reverse=True)
-
-            # Check for new critical alerts (priority 4-5: High and Disaster)
-            current_critical_ids = {
-                t["triggerid"] for t in triggers if int(t["priority"]) >= 4
-            }
-            new_critical_alerts = current_critical_ids - self.known_critical_alerts
-
-            # Send notifications for new critical alerts
-            # Skip on initial load to avoid spam - only notify on alerts that appear after startup
-            notifications_enabled = self.config.getboolean(
-                "notifications", "enable", fallback=True
-            )
-            if notifications_enabled and new_critical_alerts and not self.initial_load:
-                # Send terminal bell to flag tmux window with activity/attention
-                self.send_terminal_bell()
-
-                for trigger_id in new_critical_alerts:
-                    trigger = next(
-                        (t for t in triggers if t["triggerid"] == trigger_id), None
+                    sev_name, sev_color = severity_names.get(
+                        priority, ("Unknown", "white")
                     )
-                    if trigger:
-                        priority = int(trigger["priority"])
-                        host_name = (
-                            trigger["hosts"][0]["name"]
-                            if trigger["hosts"]
-                            else "Unknown"
+
+                    hosts = trigger.get("hosts") or []
+                    host0 = hosts[0] if hosts and isinstance(hosts[0], dict) else {}
+                    host_name = str(host0.get("name") or "Unknown")
+                    description = str(trigger.get("description") or "Unknown")
+
+                    # Truncate description to fit on screen
+                    if len(description) > 60:
+                        description = description[:57] + "..."
+
+                    last_event = trigger.get("lastEvent", {})
+                    if isinstance(last_event, list):
+                        last_event = last_event[0] if last_event else {}
+                    if not isinstance(last_event, dict):
+                        last_event = {}
+
+                    acknowledged = str(last_event.get("acknowledged", "0")) == "1"
+                    ack_status = "✓" if acknowledged else "✗"
+
+                    last_change = _safe_int(trigger.get("lastchange", 0))
+                    time_str = (
+                        datetime.fromtimestamp(last_change).strftime(
+                            "%Y-%m-%d %H:%M:%S"
                         )
-                        description = trigger["description"]
+                        if last_change > 0
+                        else "N/A"
+                    )
 
-                        severity_names_notify = {4: "High", 5: "Disaster"}
-                        severity = severity_names_notify.get(priority, "Critical")
-                        urgency = "critical" if priority == 5 else "normal"
+                    table.add_row(
+                        f"[{sev_color}]{sev_name}[/]",
+                        escape(host_name),
+                        escape(description),
+                        "PROBLEM",
+                        time_str,
+                        ack_status,
+                        key=trigger_id,
+                    )
 
-                        await self.send_desktop_notification(
-                            f"Zabbix Alert: {severity}",
-                            f"{host_name}: {description}",
-                            urgency=urgency,
-                        )
-
-            # Update known critical alerts and mark initial load as complete
-            self.known_critical_alerts = current_critical_ids
-            self.initial_load = False
-
-            # Populate critical table
-            for trigger in critical_triggers:
-                priority = int(trigger["priority"])
-                trigger_id = trigger["triggerid"]
-                new_triggers_cache[trigger_id] = trigger
-
-                sev_name, sev_color = severity_names.get(priority, ("Unknown", "white"))
-
-                host_name = (
-                    trigger["hosts"][0]["name"] if trigger["hosts"] else "Unknown"
-                )
-                description = trigger["description"]
-
-                # Truncate description to fit on screen
-                max_desc_length = 60
-                if len(description) > max_desc_length:
-                    description = description[: max_desc_length - 3] + "..."
-
-                last_event = trigger.get("lastEvent", [{}])
-                if isinstance(last_event, list):
-                    last_event = last_event[0] if last_event else {}
-
-                acknowledged = last_event.get("acknowledged", "0") == "1"
-                ack_status = "✓" if acknowledged else "✗"
-
-                last_change = int(trigger.get("lastchange", 0))
-                time_str = datetime.fromtimestamp(last_change).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                )
-
-                critical_table.add_row(
-                    f"[{sev_color}]{sev_name}[/]",
-                    escape(host_name),
-                    escape(description),
-                    "PROBLEM",
-                    time_str,
-                    ack_status,
-                    key=trigger_id,
-                )
-
-            # Populate info table
-            for trigger in info_triggers:
-                priority = int(trigger["priority"])
-                trigger_id = trigger["triggerid"]
-                new_triggers_cache[trigger_id] = trigger
-
-                sev_name, sev_color = severity_names.get(priority, ("Unknown", "white"))
-
-                host_name = (
-                    trigger["hosts"][0]["name"] if trigger["hosts"] else "Unknown"
-                )
-                description = trigger["description"]
-
-                # Truncate description to fit on screen
-                max_desc_length = 60
-                if len(description) > max_desc_length:
-                    description = description[: max_desc_length - 3] + "..."
-
-                last_event = trigger.get("lastEvent", [{}])
-                if isinstance(last_event, list):
-                    last_event = last_event[0] if last_event else {}
-
-                acknowledged = last_event.get("acknowledged", "0") == "1"
-                ack_status = "✓" if acknowledged else "✗"
-
-                last_change = int(trigger.get("lastchange", 0))
-                time_str = datetime.fromtimestamp(last_change).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                )
-
-                info_table.add_row(
-                    f"[{sev_color}]{sev_name}[/]",
-                    escape(host_name),
-                    escape(description),
-                    "PROBLEM",
-                    time_str,
-                    ack_status,
-                    key=trigger_id,
-                )
+            _add_rows(critical_table, critical_triggers)
+            _add_rows(info_table, info_triggers)
 
             # Now update the triggers cache after all rows are added
             self.triggers_cache = new_triggers_cache
@@ -1750,12 +1722,56 @@ class ZabTerm(App):
 
             # Calculate cache age
             assert self.zabbix is not None
-            cache_age = time.time() - self.zabbix._triggers_cache_time
+            cache_age = time.time() - getattr(
+                self.zabbix, "_triggers_cache_time", 0
+            )
             cache_indicator = " [cached]" if cache_age < 1 else ""
 
             self.sub_title = (
                 f"Last update: {datetime.now().strftime('%H:%M:%S')}{cache_indicator}"
             )
+
+            # Notify about new critical alerts only after the tables
+            # above have been repopulated (previously the tables sat
+            # blank while notifications were sent one by one), and
+            # skip the initial load to avoid a startup flood.
+            self.known_critical_alerts = current_critical_ids
+            self.initial_load = False
+            if new_critical_alerts and not was_initial_load:
+                # Terminal bell flags the tmux window regardless of
+                # desktop-notification settings
+                self.send_terminal_bell()
+
+                notifications_enabled = self.config.getboolean(
+                    "notifications", "enable", fallback=True
+                )
+                if notifications_enabled:
+                    by_id = {t["triggerid"]: t for t in triggers}
+                    sends = []
+                    for trigger_id in new_critical_alerts:
+                        trigger = by_id.get(trigger_id)
+                        if not trigger:
+                            continue
+                        priority = _safe_priority(trigger.get("priority"))
+                        hosts = trigger.get("hosts") or []
+                        host0 = (
+                            hosts[0] if hosts and isinstance(hosts[0], dict) else {}
+                        )
+                        host_name = str(host0.get("name") or "Unknown")
+                        description = str(trigger.get("description") or "Unknown")
+                        severity = {4: "High", 5: "Disaster"}.get(
+                            priority, "Critical"
+                        )
+                        urgency = "critical" if priority == 5 else "normal"
+                        sends.append(
+                            self.send_desktop_notification(
+                                f"Zabbix Alert: {severity}",
+                                f"{host_name}: {description}",
+                                urgency=urgency,
+                            )
+                        )
+                    if sends:
+                        await asyncio.gather(*sends)
 
         except Exception as e:
             self._restoring_selection = False
@@ -1771,6 +1787,14 @@ class ZabTerm(App):
         self._restoring_selection = False
 
         if detail_trigger_id is None:
+            # Nothing selected any more (e.g. all alerts cleared):
+            # don't leave stale details of a vanished alert on screen
+            try:
+                self.query_one("#detail-content-widget", Static).update(
+                    "Select an alert to view details..."
+                )
+            except Exception:
+                pass
             return
 
         self.last_selected_trigger_id = detail_trigger_id
@@ -1821,7 +1845,9 @@ def main():
         nargs="?",
         help="Path to config file (optional if config exists in standard location)",
     )
-    parser.add_argument("--version", action="version", version="zabterm 1.0.0")
+    parser.add_argument(
+        "--version", action="version", version=f"zabterm {__version__}"
+    )
 
     args = parser.parse_args()
 

@@ -10,7 +10,9 @@ verify_ssl = true
 refresh_interval = 10
 
 [display]
+# Maximum number of alerts to display (0 = unlimited)
 max_alerts = 100
+# Sort order: lastchange (most recent first) or priority (highest severity first)
 sort_by = lastchange
 show_acknowledged = true
 severity_filter = 0

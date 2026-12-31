@@ -155,8 +155,8 @@ This will make tmux highlight the window in the status bar when new alerts appea
 - `refresh_interval`: Auto-refresh interval in seconds
 
 ### [display] section
-- `max_alerts`: Maximum number of alerts to display
-- `sort_by`: Sort field (lastchange)
+- `max_alerts`: Maximum number of alerts to display (0 = unlimited)
+- `sort_by`: Sort field (`lastchange` or `priority`)
 - `show_acknowledged`: Show acknowledged alerts (true/false)
 - `severity_filter`: Minimum severity level (0-5)
   - 0: Not classified
@@ -173,12 +173,11 @@ This will make tmux highlight the window in the status bar when new alerts appea
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.9+
 - Textual 0.47.0+
 - httpx 0.25.0+
 - jeepney 0.8.0+
-- Requests 2.31.0+
-- Zabbix API 5.0+ (should work with most versions)
+- Zabbix API 6.2+ (session/API-token auth uses the `Authorization: Bearer` header)
 
 ## License
 
